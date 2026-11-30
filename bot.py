@@ -3,6 +3,7 @@ import email
 import imaplib
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -20,19 +21,27 @@ from aiogram.types import (
 )
 
 # Данные подтягиваются из "Переменных окружения" Bothost
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-EMAIL_LOGIN = os.getenv("EMAIL_LOGIN")
-EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+EMAIL_LOGIN = os.getenv("EMAIL_LOGIN", "").strip()
+EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "").strip()
+
+if not BOT_TOKEN or not EMAIL_LOGIN or not EMAIL_PASSWORD:
+    raise RuntimeError(
+        "ОШИБКА: Не заполнены переменные окружения BOT_TOKEN, EMAIL_LOGIN или EMAIL_PASSWORD в настройках хостинга!"
+    )
 
 CHANNEL_ID = "@XBOX_GAMES_CODE"
 CHANNEL_URL = "https://t.me/XBOX_GAMES_CODE"
 IMAP_SERVER = "imap.gmail.com"
 
+# Совпадает с инструкцией для покупателей (15 минут)
+MAX_EMAIL_AGE_MINUTES = 15
+# Антифлуд: не чаще 1 запроса в 5 секунд от одного пользователя (защита Gmail от параллельных сессий)
+COOLDOWN_SECONDS = 5
+
 MS_SENDER = "accountprotection.microsoft.com"
-MAX_EMAIL_AGE_MINUTES = 5
 
 # СТОП-СЛОВА: блокируют письма о смене пароля, сбросе и изменении настроек
-# (убрано "remove", т.к. оно есть в стандартной нижней подписи всех писем Microsoft)
 FORBIDDEN_WORDS = (
     "парол",          # пароль, пароля
     "сброс",          # сброс пароля
@@ -50,7 +59,7 @@ FORBIDDEN_WORDS = (
     "turn off",
 )
 
-# ТОЧНЫЕ ФРАЗЫ ИЗ ВАШИХ ПРАВИЛЬНЫХ ПИСЕМ
+# ТОЧНЫЕ ФРАЗЫ ИЗ ПРАВИЛЬНЫХ ПИСЕМ MICROSOFT
 ALLOWED_TEMPLATES = (
     "используйте для личной учетной записи майкрософт",
     "please use the following security code for your personal microsoft account",
@@ -58,6 +67,9 @@ ALLOWED_TEMPLATES = (
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+# Словарь для хранения времени последнего запроса каждого пользователя
+user_last_request: dict[int, float] = {}
 
 
 def get_main_keyboard() -> ReplyKeyboardMarkup:
@@ -145,7 +157,7 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
 
             msg = email.message_from_bytes(msg_data[0][1])
 
-            # 1. Проверка свежести письма (не старше 5 минут)
+            # 1. Проверка свежести письма (не старше 15 минут)
             date_header = msg.get("Date")
             if date_header:
                 email_dt = parsedate_to_datetime(date_header)
@@ -157,7 +169,6 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
 
             subject = decode_email_subject(msg.get("Subject", ""))
             body = extract_text_from_email(msg)
-            # Убираем HTML-теги и лишние переносы строк/пробелы
             clean_text = re.sub(r"<[^>]+>", " ", body)
             normalized_text = re.sub(r"\s+", " ", f"{subject} {clean_text}").lower()
 
@@ -167,7 +178,7 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
                 mail.store(e_id, "+FLAGS", "\\Seen")
                 continue
 
-            # 3. Проверка соответствия вашим правильным шаблонам писем
+            # 3. Проверка соответствия правильным шаблонам писем
             if not any(tmpl in normalized_text for tmpl in ALLOWED_TEMPLATES):
                 continue
 
@@ -215,10 +226,14 @@ async def cmd_start(message: Message):
 @dp.callback_query(F.data == "check_sub")
 async def callback_check_sub(callback: CallbackQuery):
     if await is_subscribed(callback.from_user.id):
-        await callback.message.delete()
-        await callback.message.answer(
-            "✅ Подписка подтверждена! Теперь вы можете получить код.\n\n"
-            "Запросите код при входе в аккаунт, подождите 5–10 секунд и нажмите кнопку ниже:",
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await bot.send_message(
+            chat_id=callback.from_user.id,
+            text="✅ Подписка подтверждена! Теперь вы можете получить код.\n\n"
+                 "Запросите код при входе в аккаунт, подождите 5–10 секунд и нажмите кнопку ниже:",
             reply_markup=get_main_keyboard(),
         )
     else:
@@ -227,7 +242,9 @@ async def callback_check_sub(callback: CallbackQuery):
 
 @dp.message(F.text)
 async def handle_code_request(message: Message):
-    if not await is_subscribed(message.from_user.id):
+    user_id = message.from_user.id
+
+    if not await is_subscribed(user_id):
         await message.answer(
             "🔒 Доступ закрыт. Чтобы запросить код, подпишитесь на наш канал:",
             reply_markup=get_sub_keyboard(),
@@ -243,6 +260,15 @@ async def handle_code_request(message: Message):
         )
         return
 
+    # Проверка антифлуда (защита от спама кнопкой)
+    now_ts = time.monotonic()
+    last_ts = user_last_request.get(user_id, 0.0)
+    if now_ts - last_ts < COOLDOWN_SECONDS:
+        wait_sec = int(COOLDOWN_SECONDS - (now_ts - last_ts)) + 1
+        await message.answer(f"⏳ Подождите ещё {wait_sec} сек. перед повторным запросом.")
+        return
+    user_last_request[user_id] = now_ts
+
     wait_msg = await message.answer("⏳ Проверяю почту, подождите пару секунд...")
 
     try:
@@ -251,7 +277,7 @@ async def handle_code_request(message: Message):
         if status == "ok" and code:
             await wait_msg.edit_text(
                 f"✅ Ваш код безопасности: `{code}`\n\n"
-                f"_(Нажмите на код, чтобы скопировать)_",
+                f"_(Нажмите на код, чтобы скопировать. Действует 15 минут)_",
                 parse_mode="Markdown",
             )
         elif status == "blocked":
@@ -262,7 +288,7 @@ async def handle_code_request(message: Message):
             )
         else:
             await wait_msg.edit_text(
-                "📭 Свежих писем с кодом (за последние 5 минут) не найдено.\n\n"
+                "📭 Свежих писем с кодом (за последние 15 минут) не найдено.\n\n"
                 "Убедитесь, что вы нажали «Отправить код» при входе в аккаунт, подождите 10 секунд и нажмите кнопку еще раз."
             )
     except imaplib.IMAP4.error as e:
@@ -274,7 +300,7 @@ async def handle_code_request(message: Message):
 
 
 async def main():
-    print("Бот запущен и готов к работе...")
+    print(f"Бот запущен и отслеживает почту {EMAIL_LOGIN}...")
     await dp.start_polling(bot)
 
 
