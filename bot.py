@@ -24,32 +24,30 @@ from aiogram.types import (
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 EMAIL_LOGIN = os.getenv("EMAIL_LOGIN", "").strip()
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "").strip()
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
+ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
 
 if not BOT_TOKEN or not EMAIL_LOGIN or not EMAIL_PASSWORD:
     raise RuntimeError(
-        "ОШИБКА: Не заполнены переменные окружения BOT_TOKEN, EMAIL_LOGIN или EMAIL_PASSWORD в настройках хостинга!"
+        "ОШИБКА: Не заполнены переменные окружения BOT_TOKEN, EMAIL_LOGIN или EMAIL_PASSWORD!"
     )
 
 CHANNEL_ID = "@XBOX_GAMES_CODE"
 CHANNEL_URL = "https://t.me/XBOX_GAMES_CODE"
 IMAP_SERVER = "imap.gmail.com"
 
-# Совпадает с инструкцией для покупателей (15 минут)
 MAX_EMAIL_AGE_MINUTES = 15
-# Антифлуд: не чаще 1 запроса в 5 секунд от одного пользователя (защита Gmail от параллельных сессий)
 COOLDOWN_SECONDS = 5
-
 MS_SENDER = "accountprotection.microsoft.com"
 
-# СТОП-СЛОВА: блокируют письма о смене пароля, сбросе и изменении настроек
 FORBIDDEN_WORDS = (
-    "парол",          # пароль, пароля
-    "сброс",          # сброс пароля
-    "смен",           # смена пароля/данных
-    "измен",          # изменение сведений безопасности
-    "восстанов",      # восстановление аккаунта
-    "псевдоним",      # смена алиаса
-    "отключ",         # отключение 2FA
+    "парол",
+    "сброс",
+    "смен",
+    "измен",
+    "восстанов",
+    "псевдоним",
+    "отключ",
     "password",
     "reset",
     "change",
@@ -59,7 +57,6 @@ FORBIDDEN_WORDS = (
     "turn off",
 )
 
-# ТОЧНЫЕ ФРАЗЫ ИЗ ПРАВИЛЬНЫХ ПИСЕМ MICROSOFT
 ALLOWED_TEMPLATES = (
     "используйте для личной учетной записи майкрософт",
     "please use the following security code for your personal microsoft account",
@@ -68,8 +65,29 @@ ALLOWED_TEMPLATES = (
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Словарь для хранения времени последнего запроса каждого пользователя
 user_last_request: dict[int, float] = {}
+
+# Счётчики статистики в памяти (за текущую сессию работы бота)
+known_users: set[int] = set()
+stats = {
+    "codes_issued": 0,
+    "blocked_attempts": 0,
+    "empty_checks": 0,
+}
+
+
+async def notify_admin(text: str):
+    if not ADMIN_ID:
+        return
+    try:
+        await bot.send_message(chat_id=ADMIN_ID, text=text, parse_mode="HTML")
+    except Exception as e:
+        print(f"Не удалось отправить лог админу: {e}")
+
+
+def format_user(user) -> str:
+    username = f"@{user.username}" if user.username else "без юзернейма"
+    return f"<b>{user.full_name}</b> ({username} | <code>{user.id}</code>)"
 
 
 def get_main_keyboard() -> ReplyKeyboardMarkup:
@@ -141,7 +159,6 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
         mail.login(EMAIL_LOGIN, EMAIL_PASSWORD)
         mail.select("INBOX")
 
-        # Ищем только НЕПРОЧИТАННЫЕ письма от Microsoft
         status, messages = mail.search(None, f'(UNSEEN FROM "{MS_SENDER}")')
         if status != "OK" or not messages[0]:
             return None, "not_found"
@@ -157,7 +174,6 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
 
             msg = email.message_from_bytes(msg_data[0][1])
 
-            # 1. Проверка свежести письма (не старше 15 минут)
             date_header = msg.get("Date")
             if date_header:
                 email_dt = parsedate_to_datetime(date_header)
@@ -172,17 +188,14 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
             clean_text = re.sub(r"<[^>]+>", " ", body)
             normalized_text = re.sub(r"\s+", " ", f"{subject} {clean_text}").lower()
 
-            # 2. Фильтр стоп-слов (блокировка смены пароля/настроек)
             if any(word in normalized_text for word in FORBIDDEN_WORDS):
                 blocked_detected = True
                 mail.store(e_id, "+FLAGS", "\\Seen")
                 continue
 
-            # 3. Проверка соответствия правильным шаблонам писем
             if not any(tmpl in normalized_text for tmpl in ALLOWED_TEMPLATES):
                 continue
 
-            # 4. Извлечение кода строго после "Код безопасности:" или "Security code:"
             match = re.search(
                 r"(?:код безопасности|security code)\s*:\s*(\d{6,7})\b",
                 normalized_text,
@@ -203,9 +216,29 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
             pass
 
 
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        return
+    await message.answer(
+        f"📊 <b>Статистика бота (с последнего запуска):</b>\n\n"
+        f"👤 Уникальных пользователей: <b>{len(known_users)}</b>\n"
+        f"✅ Выдано кодов для входа: <b>{stats['codes_issued']}</b>\n"
+        f"⛔️ Заблокировано попыток смены пароля: <b>{stats['blocked_attempts']}</b>\n"
+        f"📭 Пустых проверок почты: <b>{stats['empty_checks']}</b>",
+        parse_mode="HTML",
+    )
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
-    if not await is_subscribed(message.from_user.id):
+    user = message.from_user
+    if user.id not in known_users:
+        known_users.add(user.id)
+        if user.id != ADMIN_ID:
+            await notify_admin(f"🆕 Новый пользователь запустил бота:\n{format_user(user)}")
+
+    if not await is_subscribed(user.id):
         await message.answer(
             "👋 Привет! Для доступа к боту необходимо подписаться на наш канал.\n\n"
             "Подпишитесь по кнопке ниже и нажмите «Я подписался»:",
@@ -242,7 +275,9 @@ async def callback_check_sub(callback: CallbackQuery):
 
 @dp.message(F.text)
 async def handle_code_request(message: Message):
-    user_id = message.from_user.id
+    user = message.from_user
+    user_id = user.id
+    known_users.add(user_id)
 
     if not await is_subscribed(user_id):
         await message.answer(
@@ -253,6 +288,8 @@ async def handle_code_request(message: Message):
 
     text = message.text.lower()
     if "код" not in text:
+        if user_id != ADMIN_ID:
+            await notify_admin(f"💬 Сообщение от {format_user(user)}:\n<code>{message.text}</code>")
         await message.answer(
             "Нажмите кнопку **«🔑 Запросить код»** ниже, чтобы получить код для входа.",
             reply_markup=get_main_keyboard(),
@@ -260,7 +297,6 @@ async def handle_code_request(message: Message):
         )
         return
 
-    # Проверка антифлуда (защита от спама кнопкой)
     now_ts = time.monotonic()
     last_ts = user_last_request.get(user_id, 0.0)
     if now_ts - last_ts < COOLDOWN_SECONDS:
@@ -275,25 +311,38 @@ async def handle_code_request(message: Message):
         code, status = await asyncio.to_thread(fetch_latest_microsoft_code)
 
         if status == "ok" and code:
+            stats["codes_issued"] += 1
             await wait_msg.edit_text(
                 f"✅ Ваш код безопасности: `{code}`\n\n"
                 f"_(Нажмите на код, чтобы скопировать. Действует 15 минут)_",
                 parse_mode="Markdown",
             )
+            if user_id != ADMIN_ID:
+                await notify_admin(
+                    f"✅ <b>Выдан код:</b> <code>{code}</code>\n"
+                    f"Покупатель: {format_user(user)}"
+                )
         elif status == "blocked":
+            stats["blocked_attempts"] += 1
             await wait_msg.edit_text(
                 "⛔️ **Запрос отклонён системой безопасности.**\n\n"
                 "Бот выдаёт коды **только для входа** в аккаунт. Коды для смены пароля или настроек безопасности не выдаются.",
                 parse_mode="Markdown",
             )
+            await notify_admin(
+                f"🚨 <b>АЛЕРТ БЕЗОПАСНОСТИ!</b>\n"
+                f"Заблокирована попытка получить код не для входа (смена пароля/данных).\n"
+                f"Кто запросил: {format_user(user)}"
+            )
         else:
+            stats["empty_checks"] += 1
             await wait_msg.edit_text(
                 "📭 Свежих писем с кодом (за последние 15 минут) не найдено.\n\n"
                 "Убедитесь, что вы нажали «Отправить код» при входе в аккаунт, подождите 10 секунд и нажмите кнопку еще раз."
             )
     except imaplib.IMAP4.error as e:
         await wait_msg.edit_text("⚠️ Ошибка подключения к почте. Напишите продавцу.")
-        print(f"Ошибка авторизации IMAP: {e}")
+        await notify_admin(f"⚠️ <b>Ошибка авторизации IMAP!</b> Проверьте пароль приложения Gmail.\n<code>{e}</code>")
     except Exception as e:
         await wait_msg.edit_text("⚠️ Техническая ошибка при получении письма. Напишите продавцу.")
         print(f"Ошибка IMAP: {e}")
