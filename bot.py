@@ -60,6 +60,8 @@ FORBIDDEN_WORDS = (
 ALLOWED_TEMPLATES = (
     "используйте для личной учетной записи майкрософт",
     "please use the following security code for your personal microsoft account",
+    "мы получили запрос на отправку разового кода для вашей учетной записи майкрософт",
+    "we received your request for a single-use code to use with your microsoft account",
 )
 
 bot = Bot(token=BOT_TOKEN)
@@ -197,7 +199,7 @@ def fetch_latest_microsoft_code() -> tuple[str | None, str]:
                 continue
 
             match = re.search(
-                r"(?:код безопасности|security code)\s*:\s*(\d{6,7})\b",
+                r"(?:код безопасности|security code|ваш разовый код|your single-use code is)\s*:\s*(\d{6,7})\b",
                 normalized_text,
                 re.IGNORECASE,
             )
