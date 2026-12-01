@@ -221,14 +221,18 @@ def check_single_mailbox(login: str, password: str) -> tuple[str | None, str, da
             clean_text = re.sub(r"<[^>]+>", " ", body)
             normalized_text = re.sub(r"\s+", " ", f"{subject} {clean_text}").lower()
 
+            # 1. Сначала отсеиваем информационные письма ("Новый вход", "Новое приложение" и т.д.)
+            if not any(tmpl in normalized_text for tmpl in ALLOWED_TEMPLATES):
+                mail.store(e_id, "+FLAGS", "\\Seen")
+                continue
+
+            # 2. Затем проверяем письмо с кодом на запрещённые слова (смена пароля/данных)
             if any(word in normalized_text for word in FORBIDDEN_WORDS):
                 blocked_detected = True
                 mail.store(e_id, "+FLAGS", "\\Seen")
                 continue
 
-            if not any(tmpl in normalized_text for tmpl in ALLOWED_TEMPLATES):
-                continue
-
+            # 3. Извлекаем сам код
             match = re.search(
                 r"(?:код безопасности|security code|ваш разовый код|your single-use code is)\s*:\s*(\d{6,7})\b",
                 normalized_text,
